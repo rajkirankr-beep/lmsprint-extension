@@ -175,6 +175,8 @@
     /* Filter & Selection Bar */
     .filter-bar {
       display: flex;
+      flex-wrap: wrap;
+      row-gap: 6px;
       align-items: center;
       justify-content: space-between;
       margin-bottom: 8px;
@@ -321,8 +323,19 @@
       border: 1px solid var(--accent-border);
     }
 
-    .type-badge.ppt,
-    .type-badge.pptx {
+    .type-badge.docs {
+      color: #6FB7FF;
+      background: rgba(111, 183, 255, 0.12);
+      border: 1px solid rgba(111, 183, 255, 0.35);
+    }
+
+    .type-badge.other {
+      color: var(--text-secondary);
+      background: var(--surface-hover);
+      border: 1px solid var(--border-light);
+    }
+
+    .type-badge.slides {
       color: var(--warning);
       background: rgba(255, 167, 38, 0.12);
       border: 1px solid rgba(255, 167, 38, 0.35);
@@ -509,8 +522,10 @@
   <section class="filter-bar">
     <div class="tabs">
       <button id="tab-all" class="tab-btn active" data-filter="all">All <span id="count-all">(0)</span></button>
-      <button id="tab-pdf" class="tab-btn" data-filter="pdf">PDFs <span id="count-pdf">(0)</span></button>
-      <button id="tab-ppt" class="tab-btn" data-filter="ppt">PPTs <span id="count-ppt">(0)</span></button>
+      <button id="tab-pdf" class="tab-btn" data-filter="pdf">PDF <span id="count-pdf">(0)</span></button>
+      <button id="tab-slides" class="tab-btn" data-filter="slides">Slides <span id="count-slides">(0)</span></button>
+      <button id="tab-docs" class="tab-btn" data-filter="docs">Docs <span id="count-docs">(0)</span></button>
+      <button id="tab-other" class="tab-btn" data-filter="other">Other <span id="count-other">(0)</span></button>
     </div>
     <div class="selection-controls">
       <button id="select-all-btn" class="link-action">Select All</button>
