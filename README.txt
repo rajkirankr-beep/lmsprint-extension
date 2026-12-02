@@ -1,42 +1,48 @@
-LMSprint — LMS Bulk Downloader (Chrome Extension)
+LMSprint — Bulk File Downloader (Chrome Extension)
 
-VERSION 2.0.0
+VERSION 3.1.0
 
 WHAT IT DOES
-- Scans the currently open course page on https://lmsug25.iiitkottayam.ac.in/ (or *.iiitkottayam.ac.in).
-- Detects PDF and PowerPoint (PPT, PPTX) resources:
-  * Direct file links and Moodle pluginfile.php links
-  * Resolves Moodle resource-view pages (/mod/resource/view.php) using your existing authenticated session
-  * Inspects redirect URLs, Content-Disposition headers, and embedded HTML viewers
-- Selective Downloads:
-  * Checkbox for each resource, with all items selected by default
-  * Select All / Deselect All quick controls
-  * Primary download CTA dynamically shows selected file count (e.g., "Download 12 Files")
-- Compact File Type Filters:
-  * Filter tabs: "All", "PDFs", and "PPTs" with item counts
-  * Switching filters updates view without losing selections on hidden items
-  * Download button reflects the total selected files to download
-- Filename Resolution & Preservation:
-  * Resolves actual filenames from pluginfile URLs or Content-Disposition headers
-  * Preserves course resource titles when direct filenames are generic (avoids "view(1).pdf")
-  * Sanitizes illegal characters and handles duplicates (e.g., "Slides (2).pptx")
-  * Skips folders (/mod/folder/) and unsupported files (ZIP, RAR, DOCX, etc.)
-- Downloads via Chrome's download manager into Downloads/IIITK_LMS with progress tracking.
-- Minimal, high-contrast dark industrial UI with electric lime (#E2FF32) accents.
+- Scans the page you are on — any website — and lists every downloadable file:
+  * PDF
+  * Slides: PPT, PPTX, ODP, KEY
+  * Docs: DOC, DOCX, ODT, RTF, TXT, MD, EPUB
+  * Other: XLS, XLSX, ODS, CSV, ZIP, RAR, 7Z, TAR, GZ, TGZ, BZ2
+- Finds files wherever they are hosted (same site, CDNs, S3, …), including
+  embedded viewers (iframe/embed/object) and PDF viewers like ?file=….pdf.
+- Google Drive & Docs:
+  * Drive file links (drive.google.com/file/d/…, open?id=…) become direct downloads
+  * Google Docs → PDF, Slides → PPTX, Sheets → XLSX
+  * Drive folders are skipped (shown as "N Drive folders skipped")
+  * Private Drive files, or files too large for Google's virus scan (~100 MB+),
+    download as Google's warning page instead of the file
+- Smart file names: when a link just says "Download" / "Download PDF" / "Click here",
+  the name is taken from the table row, list item, or nearest heading.
+- Moodle LMS: resolves /mod/resource/view.php pages using your logged-in session
+  (redirects, Content-Disposition headers, embedded viewers).
+- Select files individually, filter by All / PDF / Slides / Docs / Other,
+  Select All / Deselect All per filter.
+- Saves into Downloads/LMSprint/<site>/<Page_Title>_<YYYYMMDD>/. Downloads keep running in the background
+  if the popup closes; reopen it to see progress.
 
 INSTALL / UPDATE
 1. Open Chrome and go to chrome://extensions.
 2. Enable "Developer mode" in the top-right corner.
-3. Click "Load unpacked" and select the extension directory containing manifest.json.
-   (If updating an existing install, click the "Reload" icon on the LMSprint card).
-4. Sign in to https://lmsug25.iiitkottayam.ac.in/.
-5. Navigate to any course page containing lecture slides or documents.
-6. Click the LMSprint extension icon in the Chrome toolbar.
-7. Filter by All / PDFs / PPTs, customize selections, and click "Download N Files".
-8. If prompted by Chrome, allow multiple downloads for the LMS domain.
+3. Click "Load unpacked" and select the folder containing manifest.json.
+   (If updating, click the "Reload" icon on the LMSprint card.)
+4. Open any page that lists files and click the LMSprint toolbar icon.
+5. Pick a filter, adjust selections, and click "Download N Files".
+   Downloads run in the background — you can close or minimize the popup.
+   Reopen it any time to see progress.
+6. If Chrome asks, allow multiple downloads for the site.
+
+PERMISSIONS
+- activeTab + scripting: read links only on the tab where you open the popup.
+- downloads: save the files.
+- storage: remember download progress while the popup is closed.
+- No access to any site until you click the extension.
 
 SECURITY & PRIVACY
 - Runs entirely in your local browser.
-- Does not collect, log, or transmit any credentials, tokens, or session cookies.
-- All downloads use the browser's active authenticated session.
-- Moodle resource pages that cannot be resolved to a PDF/PPT/PPTX are safely skipped.
+- Does not collect, log, or transmit credentials, tokens, or cookies.
+- Downloads use the browser's existing session.

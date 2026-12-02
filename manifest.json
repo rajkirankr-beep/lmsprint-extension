@@ -1,16 +1,13 @@
 {
   "manifest_version": 3,
-  "name": "LMSprint — LMS Bulk Downloader",
-  "version": "2.0.0",
-  "description": "Selectively bulk download PDFs and PowerPoint presentations (PPT, PPTX) from IIIT Kottayam LMS using your authenticated session.",
+  "name": "LMSprint — Bulk File Downloader",
+  "version": "3.1.0",
+  "description": "Bulk download PDFs, slides, documents, sheets and archives from any web page — including Google Drive and Docs links and Moodle LMS courses.",
   "permissions": [
     "activeTab",
     "scripting",
-    "downloads"
-  ],
-  "host_permissions": [
-    "https://lmsug25.iiitkottayam.ac.in/*",
-    "https://*.iiitkottayam.ac.in/*"
+    "downloads",
+    "storage"
   ],
   "icons": {
     "16": "icons/icon16.png",
@@ -25,5 +22,8 @@
       "32": "icons/icon32.png"
     },
     "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "background.js"
   }
 }

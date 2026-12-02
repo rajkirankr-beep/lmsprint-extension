@@ -1,6 +1,262 @@
-// LMSprint - LMS Resource Bulk Downloader
+// LMSprint - Bulk File Downloader
 // Popup Controller & Page Scanner
 
+// ─────────────────────────────────────────────────────────────
+// File type registry (shared by popup + documented for scanner)
+// ─────────────────────────────────────────────────────────────
+const CATEGORY_BY_EXT = {
+  pdf: 'pdf',
+  ppt: 'slides', pptx: 'slides', odp: 'slides', key: 'slides',
+  doc: 'docs', docx: 'docs', odt: 'docs', rtf: 'docs', txt: 'docs', md: 'docs', epub: 'docs',
+  xls: 'other', xlsx: 'other', ods: 'other', csv: 'other',
+  zip: 'other', rar: 'other', '7z': 'other', tar: 'other', gz: 'other', tgz: 'other', bz2: 'other'
+};
+
+function categoryOf(type) {
+  return CATEGORY_BY_EXT[type] || 'other';
+}
+
+// ─────────────────────────────────────────────────────────────
+// In-page scanner. Injected via chrome.scripting.executeScript,
+// so it must be fully self-contained (no outer references).
+// ─────────────────────────────────────────────────────────────
+async function scanPageForFiles() {
+  const EXTS = ['pdf', 'ppt', 'pptx', 'odp', 'key', 'doc', 'docx', 'odt', 'rtf', 'txt', 'md', 'epub',
+    'xls', 'xlsx', 'ods', 'csv', 'zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'bz2'];
+  const EXT_RE = new RegExp(`\\.(${EXTS.join('|')})$`, 'i');
+
+  const host = location.hostname;
+  const site = host.replace(/^www\./, '');
+  const h1 = document.querySelector('.page-header-headings h1, #page-header h1, h1');
+  let pageTitle = (h1?.innerText || document.title || site).trim();
+  pageTitle = pageTitle.replace(/\s*\|\s*.*$/, '').trim();
+  pageTitle = pageTitle.replace(/^course\s*:\s*/i, '').trim();
+
+  const isMoodle = !!document.querySelector('a[href*="/mod/resource/view.php"], a[href*="/pluginfile.php/"]') ||
+    /moodle/i.test(document.querySelector('meta[name="keywords"]')?.content || '');
+
+  const clean = (s) => (s || '').replace(/\s+/g, ' ').trim();
+
+  function extOf(value) {
+    const path = (value || '').split(/[?#]/)[0];
+    const m = path.match(EXT_RE);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  function extFromContentType(ct) {
+    ct = (ct || '').toLowerCase();
+    if (ct.includes('application/pdf')) return 'pdf';
+    if (ct.includes('presentationml.presentation')) return 'pptx';
+    if (ct.includes('ms-powerpoint')) return 'ppt';
+    if (ct.includes('wordprocessingml.document')) return 'docx';
+    if (ct.includes('msword')) return 'doc';
+    if (ct.includes('spreadsheetml.sheet')) return 'xlsx';
+    if (ct.includes('ms-excel')) return 'xls';
+    if (ct.includes('application/zip')) return 'zip';
+    return null;
+  }
+
+  function lastSegment(u) {
+    const segs = u.pathname.split('/').filter(Boolean);
+    try { return decodeURIComponent(segs[segs.length - 1] || ''); } catch { return segs[segs.length - 1] || ''; }
+  }
+
+  // Google Drive / Docs link → direct download
+  // Returns { url, type|null, rawFilename } | { folder: true } | null
+  function rewriteGoogle(u) {
+    const h = u.hostname;
+    if (h === 'drive.google.com' || h === 'drive.usercontent.google.com') {
+      if (/\/drive\/(?:u\/\d+\/)?folders\//.test(u.pathname) || /\/folderview/.test(u.pathname)) return { folder: true };
+      let id = (u.pathname.match(/\/file\/d\/([\w-]{10,})/) || [])[1] ||
+        (/^\/(?:open|uc|download)$/.test(u.pathname) ? u.searchParams.get('id') : null);
+      if (!id) return null;
+      return { url: `https://drive.google.com/uc?export=download&id=${id}`, type: null, rawFilename: '', key: `gdrive:${id}` };
+    }
+    if (h === 'docs.google.com') {
+      const m = u.pathname.match(/^\/(document|presentation|spreadsheets)\/d\/([\w-]{10,})/);
+      if (!m) return null;
+      const [, kind, id] = m;
+      if (kind === 'document') return { url: `https://docs.google.com/document/d/${id}/export?format=pdf`, type: 'pdf', rawFilename: '', key: `gdoc:${id}` };
+      if (kind === 'presentation') return { url: `https://docs.google.com/presentation/d/${id}/export/pptx`, type: 'pptx', rawFilename: '', key: `gdoc:${id}` };
+      return { url: `https://docs.google.com/spreadsheets/d/${id}/export?format=xlsx`, type: 'xlsx', rawFilename: '', key: `gdoc:${id}` };
+    }
+    return null;
+  }
+
+  // Generic link text → look around the link for a real name
+  const GENERIC_RE = /^(?:download(?:\s+(?:now|here|file|link|pdf|ppt|pptx|doc|docx|zip|paper|notes))?|click\s+here|here|view(?:\s+pdf)?|open|link|pdf|ppt|docx?|get\s+(?:it|pdf)|file|attachment|\d+(?:\.\d+)?\s*(?:kb|mb))$/i;
+
+  function textWithout(container, anchor) {
+    const clone = container.cloneNode(true);
+    // Remove the anchor's own text from the clone (match by href + text)
+    clone.querySelectorAll('a, button, script, style').forEach(el => {
+      if (el.contains && (el.getAttribute('href') === anchor.getAttribute('href') || el.tagName !== 'A')) el.remove();
+    });
+    return clean(clone.innerText || clone.textContent);
+  }
+
+  function contextLabel(a) {
+    const tr = a.closest('tr');
+    if (tr) {
+      const parts = [...tr.cells].filter(c => !c.contains(a)).map(c => clean(c.innerText)).filter(t => t && !GENERIC_RE.test(t));
+      if (parts.length) return parts.join(' - ');
+    }
+    const li = a.closest('li');
+    if (li) {
+      const t = textWithout(li, a);
+      if (t && t.length <= 140 && !GENERIC_RE.test(t)) return t;
+    }
+    // Walk up a few levels looking for a short block of nearby text
+    let el = a.parentElement;
+    for (let i = 0; i < 3 && el && el !== document.body; i++, el = el.parentElement) {
+      const t = textWithout(el, a);
+      if (t && t.length <= 140 && !GENERIC_RE.test(t)) return t;
+      if (t && t.length > 140) break;
+    }
+    // Nearest previous heading
+    el = a;
+    while (el && el !== document.body) {
+      let p = el.previousElementSibling;
+      while (p) {
+        if (/^H[1-6]$/.test(p.tagName)) return clean(p.innerText);
+        const inner = p.querySelector && [...p.querySelectorAll('h1,h2,h3,h4,h5,h6')].pop();
+        if (inner) return clean(inner.innerText);
+        p = p.previousElementSibling;
+      }
+      el = el.parentElement;
+    }
+    return '';
+  }
+
+  function labelFor(a) {
+    let label = '';
+    const instEl = a.querySelector('.instancename'); // Moodle
+    if (instEl) {
+      const c = instEl.cloneNode(true);
+      c.querySelectorAll('.accesshide').forEach(el => el.remove());
+      label = clean(c.innerText);
+    }
+    if (!label) label = clean(a.innerText || a.getAttribute('aria-label') || a.title || '');
+    label = label.replace(/\s+(?:File|Document|Resource)\s*$/i, '').trim();
+    if (!label || GENERIC_RE.test(label) || label.length < 3) {
+      const ctx = contextLabel(a);
+      if (ctx) return { label: ctx, linkText: label };
+    }
+    return { label, linkText: label };
+  }
+
+  // Guess type for Drive files from the link text ("Download PDF")
+  function hintType(text) {
+    const m = (text || '').match(/\b(pdf|pptx?|docx?|xlsx?|zip)\b/i);
+    return m ? m[1].toLowerCase() : null;
+  }
+
+  const discovered = [];
+  const seen = new Set();
+  let skippedFolders = 0;
+
+  function add(key, url, label, rawFilename, type) {
+    if (!url || seen.has(key)) return;
+    seen.add(key);
+    discovered.push({ url, label: label || rawFilename || 'file', rawFilename: rawFilename || '', type: type || null });
+  }
+
+  // Collect candidates: anchors + embedded viewers
+  const elements = [
+    ...document.querySelectorAll('a[href]'),
+    ...document.querySelectorAll('iframe[src], embed[src], object[data]')
+  ];
+  const moodleViews = [];
+
+  for (const el of elements) {
+    const raw = el.getAttribute('href') || el.getAttribute('src') || el.getAttribute('data');
+    if (!raw || /^(?:javascript|mailto|tel|data):/i.test(raw)) continue;
+    let u;
+    try { u = new URL(raw, location.href); } catch { continue; }
+    if (!/^https?:$/.test(u.protocol)) continue;
+
+    const { label, linkText } = el.tagName === 'A' ? labelFor(el) : { label: clean(el.title || ''), linkText: '' };
+
+    // Google Drive / Docs
+    const g = rewriteGoogle(u);
+    if (g?.folder) { skippedFolders++; continue; }
+    if (g) {
+      add(g.key, g.url, label, g.rawFilename, g.type || hintType(linkText) || hintType(label));
+      continue;
+    }
+
+    // Direct file link (any host)
+    const name = lastSegment(u);
+    const ext = extOf(name) || extOf(u.pathname);
+    if (ext) {
+      const cleanHref = u.origin + u.pathname + u.search;
+      add(cleanHref, cleanHref, label, name, ext);
+      continue;
+    }
+
+    // PDF viewers that wrap the real file (?file=…pdf, ?url=…pdf)
+    for (const p of ['file', 'url', 'src', 'doc']) {
+      const v = u.searchParams.get(p);
+      if (v && extOf(v)) {
+        try {
+          const inner = new URL(v, u.href);
+          add(inner.href, inner.href, label, lastSegment(inner), extOf(inner.pathname));
+        } catch {}
+        break;
+      }
+    }
+
+    // Moodle resource pages (same origin only)
+    if (isMoodle && u.hostname === host && /\/mod\/resource\/view\.php$/i.test(u.pathname)) {
+      moodleViews.push({ url: u.origin + u.pathname + u.search, label });
+    }
+  }
+
+  // Resolve Moodle /mod/resource/view.php links with the logged-in session
+  for (const item of moodleViews) {
+    if (seen.has(item.url)) continue;
+    try {
+      const response = await fetch(item.url, { credentials: 'include', redirect: 'follow' });
+      const finalUrl = response.url || item.url;
+      const contentType = response.headers.get('content-type') || '';
+      const contentDisp = response.headers.get('content-disposition') || '';
+
+      let dispFilename = '';
+      const cd = contentDisp.match(/filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?/i);
+      if (cd) { try { dispFilename = decodeURIComponent(cd[1].trim()); } catch { dispFilename = cd[1].trim(); } }
+
+      const finalPath = lastSegment(new URL(finalUrl));
+      const type = extOf(dispFilename) || extOf(finalPath) || extFromContentType(contentType);
+      if (type) {
+        add(finalUrl, finalUrl, item.label, dispFilename || finalPath, type);
+        continue;
+      }
+
+      if (contentType.includes('text/html')) {
+        const doc = new DOMParser().parseFromString(await response.text(), 'text/html');
+        const embeds = doc.querySelectorAll('iframe[src], embed[src], object[data], div.resourceworkaround a[href], div.resourcecontent a[href], a[href*="pluginfile.php"]');
+        for (const el of embeds) {
+          const src = el.getAttribute('src') || el.getAttribute('data') || el.getAttribute('href');
+          if (!src) continue;
+          try {
+            const eu = new URL(src, finalUrl);
+            const eName = lastSegment(eu);
+            const eType = extOf(eName);
+            if (eType) { add(eu.href, eu.href, item.label, eName, eType); break; }
+          } catch {}
+        }
+      }
+    } catch {
+      // Ignore fetch failure
+    }
+  }
+
+  return { pageTitle, site, items: discovered, skippedFolders };
+}
+
+// ─────────────────────────────────────────────────────────────
+// Popup UI
+// ─────────────────────────────────────────────────────────────
 document.addEventListener('DOMContentLoaded', () => {
   // DOM Elements
   const statusBadge = document.getElementById('status-badge');
@@ -14,164 +270,121 @@ document.addEventListener('DOMContentLoaded', () => {
   const progressBox = document.getElementById('progress-box');
   const progressFill = document.getElementById('progress-fill');
   const statusMsgEl = document.getElementById('status-msg');
-
-  // Tabs
-  const tabAll = document.getElementById('tab-all');
-  const tabPdf = document.getElementById('tab-pdf');
-  const tabPpt = document.getElementById('tab-ppt');
-  const countAllEl = document.getElementById('count-all');
-  const countPdfEl = document.getElementById('count-pdf');
-  const countPptEl = document.getElementById('count-ppt');
-
-  // Select / Deselect All
   const selectAllBtn = document.getElementById('select-all-btn');
   const deselectAllBtn = document.getElementById('deselect-all-btn');
 
+  const FILTERS = ['all', 'pdf', 'slides', 'docs', 'other'];
+  const tabs = Object.fromEntries(FILTERS.map(f => [f, document.getElementById(`tab-${f}`)]));
+  const counts = Object.fromEntries(FILTERS.map(f => [f, document.getElementById(`count-${f}`)]));
+
   // State
   let allResources = [];
-  let currentFilter = 'all'; // 'all' | 'pdf' | 'ppt'
+  let currentFilter = 'all';
+  let currentSite = 'files';
   let isScanning = false;
   let isDownloading = false;
 
-  // Status message helper
+
   function setStatusMsg(msg, type = '') {
     statusMsgEl.textContent = msg;
     statusMsgEl.className = `status-msg ${type}`.trim();
   }
 
-  // URL check for supported LMS
-  function isSupportedLmsUrl(url) {
-    if (!url) return false;
-    try {
-      const u = new URL(url);
-      return u.hostname === 'lmsug25.iiitkottayam.ac.in' ||
-        u.hostname.endsWith('.iiitkottayam.ac.in') ||
-        u.hostname === 'iiitkottayam.ac.in';
-    } catch {
-      return false;
-    }
+  function safeFolder(name) {
+    return (name || 'files').replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').slice(0, 80);
   }
 
-  // Sanitize and generate clean filenames
-  function makeCleanFilename(item) {
+  // Clean base name (no extension)
+  function makeBaseName(item) {
     let name = (item.rawFilename || '').trim();
-
-    // If rawFilename is generic, use label
-    if (!name || /^(?:view|download|index)(?:\.php)?(?:\s*\(\d+\))?$/i.test(name)) {
-      name = (item.label || '').trim();
+    const generic = /^(?:view|download|index|uc|export|open|file)(?:\.(?:php|aspx?|html?))?(?:\s*\(\d+\))?$/i;
+    const rawExt = name.match(/\.([a-z0-9]{1,5})$/i)?.[1]?.toLowerCase();
+    // Prefer the human label when the raw filename is generic or looks machine-made
+    // UUIDs / hashes like "c7b972f2-d03f-4b67-8889-d711a7564df6.pdf" or "a8Fk2...Q.pdf"
+    const looksMachine = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-/i.test(name) || /^[A-Za-z0-9]{24,}(?:\.\w+)?$/.test(name);
+    if (!name || generic.test(name) || looksMachine) {
+      name = (item.label || '').trim() || name;
     }
-
-    // Strip Moodle accessibility artifacts
     name = name.replace(/\s+(?:File|Document|Resource)\s*$/i, '');
-
-    // Strip illegal characters for Windows and POSIX
     name = name.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/\s+/g, ' ').trim();
-
-    // Extension normalized based on resolved type
-    const ext = item.type.toLowerCase();
-    name = name.replace(/(?:\.(?:pdf|pptx|ppt))+$/i, '');
-
-    if (!name || name === '_') {
-      name = 'lms-resource';
-    }
-
-    name = `${name}.${ext}`;
-
-    // Truncate overly long names safely preserving extension
-    if (name.length > 160) {
-      const extLen = ext.length + 1;
-      name = name.slice(0, 160 - extLen) + `.${ext}`;
-    }
-
-    return name;
+    if (item.type) name = name.replace(new RegExp(`(?:\\.${item.type})+$`, 'i'), '');
+    else if (rawExt && name.toLowerCase().endsWith(`.${rawExt}`)) name = name.slice(0, -(rawExt.length + 1));
+    if (!name || name === '_') name = 'file';
+    return name.slice(0, 150);
   }
 
-  // Deduplicate filenames across the scan batch
   function uniquifyBatch(items) {
-    const counts = new Map();
+    const used = new Map();
     return items.map((item, index) => {
-      const cleanName = makeCleanFilename(item);
-      const ext = `.${item.type.toLowerCase()}`;
-      const base = cleanName.slice(0, -ext.length);
-
-      let finalName = cleanName;
-      if (!counts.has(cleanName)) {
-        counts.set(cleanName, 1);
+      const base0 = makeBaseName(item);
+      const ext = item.type ? `.${item.type}` : '';
+      const key = (base0 + ext).toLowerCase();
+      let base = base0;
+      if (used.has(key)) {
+        const n = used.get(key) + 1;
+        used.set(key, n);
+        base = `${base0} (${n})`;
       } else {
-        const nextNum = counts.get(cleanName) + 1;
-        counts.set(cleanName, nextNum);
-        finalName = `${base} (${nextNum})${ext}`;
+        used.set(key, 1);
       }
-
       return {
         id: `res_${index}_${Date.now()}`,
         url: item.url,
         label: item.label,
-        type: item.type,
-        filename: finalName,
-        selected: true // Selected by default
+        type: item.type,                 // null = unknown until download (Drive)
+        category: item.type ? categoryOf(item.type) : 'other',
+        base,
+        filename: base + ext,
+        selected: true
       };
     });
   }
 
-  // Filtered resources based on active tab
   function getFilteredResources() {
-    if (currentFilter === 'pdf') {
-      return allResources.filter(r => r.type === 'pdf');
-    }
-    if (currentFilter === 'ppt') {
-      return allResources.filter(r => r.type === 'ppt' || r.type === 'pptx');
-    }
-    return allResources;
+    if (currentFilter === 'all') return allResources;
+    return allResources.filter(r => r.category === currentFilter);
   }
 
-  // Update CTA button label and disabled state
   function updateCtaButton() {
-    const totalSelected = allResources.filter(r => r.selected).length;
-    downloadBtnText.textContent = `Download ${totalSelected} File${totalSelected === 1 ? '' : 's'}`;
-    downloadBtn.disabled = totalSelected === 0 || isDownloading || isScanning;
+    const n = allResources.filter(r => r.selected).length;
+    downloadBtnText.textContent = `Download ${n} File${n === 1 ? '' : 's'}`;
+    downloadBtn.disabled = n === 0 || isDownloading || isScanning;
   }
 
-  // Update tab counters & summary text
-  function updateSummaryAndTabs() {
-    const pdfCount = allResources.filter(r => r.type === 'pdf').length;
-    const pptCount = allResources.filter(r => r.type === 'ppt' || r.type === 'pptx').length;
-    const allCount = allResources.length;
+  function updateSummaryAndTabs(skippedFolders = 0) {
+    const c = { all: allResources.length, pdf: 0, slides: 0, docs: 0, other: 0 };
+    allResources.forEach(r => { c[r.category]++; });
+    FILTERS.forEach(f => { counts[f].textContent = `(${c[f]})`; });
 
-    countAllEl.textContent = `(${allCount})`;
-    countPdfEl.textContent = `(${pdfCount})`;
-    countPptEl.textContent = `(${pptCount})`;
-
-    if (allCount === 0) {
-      countsSummaryEl.innerHTML = `No downloadable resources found`;
-    } else {
-      countsSummaryEl.innerHTML = `<span class="count-highlight">${pdfCount}</span> PDFs · <span class="count-highlight">${pptCount}</span> PPTs`;
+    const folderNote = skippedFolders ? ` · ${skippedFolders} Drive folder${skippedFolders === 1 ? '' : 's'} skipped` : '';
+    if (!c.all) {
+      countsSummaryEl.textContent = `No downloadable files found${folderNote}`;
+      return;
     }
+    const parts = [['pdf', 'PDF'], ['slides', 'Slides'], ['docs', 'Docs'], ['other', 'Other']]
+      .filter(([k]) => c[k]).map(([k, n]) => `<span class="count-highlight">${c[k]}</span> ${n}`);
+    countsSummaryEl.innerHTML = parts.join(' · ') + folderNote;
   }
 
-  // Render resource list DOM
   function renderList() {
     resourceListEl.replaceChildren();
     const visibleItems = getFilteredResources();
 
-    if (!allResources.length) {
+    if (!allResources.length || !visibleItems.length) {
       const emptyDiv = document.createElement('div');
       emptyDiv.className = 'empty-state';
-      emptyDiv.innerHTML = `
-        <div class="empty-state-title">No resources found</div>
-        <div class="empty-state-desc">No PDF or PPT files detected on this page. Folders and other activities are skipped.</div>
-      `;
-      resourceListEl.appendChild(emptyDiv);
-      return;
-    }
-
-    if (!visibleItems.length) {
-      const emptyDiv = document.createElement('div');
-      emptyDiv.className = 'empty-state';
-      emptyDiv.innerHTML = `
-        <div class="empty-state-title">No ${currentFilter.toUpperCase()} files</div>
-        <div class="empty-state-desc">None of the detected resources match this filter.</div>
-      `;
+      const title = document.createElement('div');
+      title.className = 'empty-state-title';
+      const desc = document.createElement('div');
+      desc.className = 'empty-state-desc';
+      if (!allResources.length) {
+        title.textContent = 'No files found';
+        desc.textContent = 'No PDF, slide, document, sheet, archive or Google Drive file links were detected on this page.';
+      } else {
+        title.textContent = 'Nothing in this filter';
+        desc.textContent = 'None of the detected files match this filter.';
+      }
+      emptyDiv.append(title, desc);
       resourceListEl.appendChild(emptyDiv);
       return;
     }
@@ -184,298 +397,114 @@ document.addEventListener('DOMContentLoaded', () => {
 
       const checkWrap = document.createElement('div');
       checkWrap.className = 'checkbox-wrap';
-
       const checkbox = document.createElement('input');
       checkbox.type = 'checkbox';
       checkbox.checked = item.selected;
       checkbox.setAttribute('aria-label', `Select ${item.filename}`);
 
-      // Checkbox click
-      checkbox.addEventListener('click', (e) => {
-        e.stopPropagation();
-        item.selected = checkbox.checked;
-        row.classList.toggle('selected', item.selected);
+      const toggle = (value) => {
+        item.selected = value;
+        checkbox.checked = value;
+        row.classList.toggle('selected', value);
         updateCtaButton();
-      });
-
-      // Row click toggles
-      row.addEventListener('click', () => {
-        checkbox.checked = !checkbox.checked;
-        item.selected = checkbox.checked;
-        row.classList.toggle('selected', item.selected);
-        updateCtaButton();
-      });
+      };
+      checkbox.addEventListener('click', (e) => { e.stopPropagation(); toggle(checkbox.checked); });
+      row.addEventListener('click', () => toggle(!checkbox.checked));
 
       const badge = document.createElement('span');
-      badge.className = `type-badge ${item.type}`;
-      badge.textContent = item.type.toUpperCase();
+      badge.className = `type-badge ${item.category}`;
+      badge.textContent = item.type ? item.type.toUpperCase() : 'DRIVE';
 
       const nameEl = document.createElement('span');
       nameEl.className = 'filename';
       nameEl.textContent = item.filename;
 
       checkWrap.appendChild(checkbox);
-      row.appendChild(checkWrap);
-      row.appendChild(badge);
-      row.appendChild(nameEl);
-
+      row.append(checkWrap, badge, nameEl);
       resourceListEl.appendChild(row);
     });
   }
 
-  // Filter tab selection
   function setFilter(filter) {
     currentFilter = filter;
-    tabAll.classList.toggle('active', filter === 'all');
-    tabPdf.classList.toggle('active', filter === 'pdf');
-    tabPpt.classList.toggle('active', filter === 'ppt');
-    // Note: Selection on hidden items is intentionally preserved!
+    FILTERS.forEach(f => tabs[f].classList.toggle('active', f === filter));
+    renderList();
+    updateCtaButton();
+  }
+  FILTERS.forEach(f => tabs[f].addEventListener('click', () => setFilter(f)));
+
+  selectAllBtn.addEventListener('click', () => {
+    getFilteredResources().forEach(r => { r.selected = true; });
+    renderList();
+    updateCtaButton();
+  });
+  deselectAllBtn.addEventListener('click', () => {
+    getFilteredResources().forEach(r => { r.selected = false; });
+    renderList();
+    updateCtaButton();
+  });
+
+  function showResults(title, site, items, skippedFolders) {
+    pageTitleEl.textContent = title;
+    pageTitleEl.title = title;
+    currentSite = site || 'files';
+    allResources = uniquifyBatch(items);
+    updateSummaryAndTabs(skippedFolders);
     renderList();
     updateCtaButton();
   }
 
-  tabAll.addEventListener('click', () => setFilter('all'));
-  tabPdf.addEventListener('click', () => setFilter('pdf'));
-  tabPpt.addEventListener('click', () => setFilter('ppt'));
-
-  // Select / Deselect visible items in current filter
-  selectAllBtn.addEventListener('click', () => {
-    const visible = getFilteredResources();
-    visible.forEach(r => { r.selected = true; });
-    renderList();
-    updateCtaButton();
-  });
-
-  deselectAllBtn.addEventListener('click', () => {
-    const visible = getFilteredResources();
-    visible.forEach(r => { r.selected = false; });
-    renderList();
-    updateCtaButton();
-  });
-
-  // Page scanning in active tab
   async function scanCurrentPage() {
     if (isScanning || isDownloading) return;
     isScanning = true;
     rescanBtn.disabled = true;
     downloadBtn.disabled = true;
     progressBox.classList.remove('active');
-    setStatusMsg('Scanning page and resolving Moodle resource links…');
+    setStatusMsg('Scanning page for downloadable files…');
 
     try {
+      // Preview mode (popup.html opened directly in a browser)
       if (typeof chrome === 'undefined' || !chrome.tabs) {
         statusBadge.className = 'status-badge connected';
         badgeText.textContent = 'Preview Mode';
-        pageTitleEl.textContent = 'CS201: Data Structures & Algorithms';
-        pageTitleEl.title = 'CS201: Data Structures & Algorithms';
-        allResources = uniquifyBatch([
-          { url: 'https://lmsug25.iiitkottayam.ac.in/pluginfile.php/1/Lecture_01_Intro.pdf', label: 'Lecture 01 - Introduction', rawFilename: 'Lecture_01_Intro.pdf', type: 'pdf' },
-          { url: 'https://lmsug25.iiitkottayam.ac.in/pluginfile.php/2/Lecture_02_Trees.pptx', label: 'Lecture 02 - Binary Trees', rawFilename: 'Lecture_02_Trees.pptx', type: 'pptx' },
-          { url: 'https://lmsug25.iiitkottayam.ac.in/pluginfile.php/3/Lecture_03_Graphs.ppt', label: 'Lecture 03 - Graph Algorithms', rawFilename: 'Lecture_03_Graphs.ppt', type: 'ppt' },
-          { url: 'https://lmsug25.iiitkottayam.ac.in/pluginfile.php/4/Syllabus_2026.pdf', label: 'Course Syllabus', rawFilename: 'Syllabus_2026.pdf', type: 'pdf' }
-        ]);
-        updateSummaryAndTabs();
-        renderList();
-        updateCtaButton();
-        setStatusMsg('Scan complete (Preview Mode). 4 resources detected.', 'success');
+        showResults('SSC CHSL 2025 Question Paper', 'example.com', [
+          { url: 'https://drive.google.com/uc?export=download&id=abc', label: 'SSC CHSL 14 Nov 2025 Shift 3', rawFilename: '', type: 'pdf' },
+          { url: 'https://drive.google.com/uc?export=download&id=def', label: 'SSC CHSL 15 Nov 2025 Shift 1', rawFilename: '', type: null },
+          { url: 'https://example.com/Lecture_02_Trees.pptx', label: 'Lecture 02 - Binary Trees', rawFilename: 'Lecture_02_Trees.pptx', type: 'pptx' },
+          { url: 'https://example.com/notes.docx', label: 'Notes', rawFilename: 'notes.docx', type: 'docx' },
+          { url: 'https://example.com/code.zip', label: 'Source code', rawFilename: 'code.zip', type: 'zip' }
+        ], 1);
+        setStatusMsg('Scan complete (Preview Mode). 5 files detected.', 'success');
         return;
       }
 
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-      if (!tab?.id || !tab.url) {
-        throw new Error('No active browser tab found.');
-      }
+      if (!tab?.id || !tab.url) throw new Error('No active browser tab found.');
 
-      const isLms = isSupportedLmsUrl(tab.url);
-      if (isLms) {
-        statusBadge.className = 'status-badge connected';
-        badgeText.textContent = 'LMS Ready';
-      } else {
+      if (!/^https?:/i.test(tab.url)) {
         statusBadge.className = 'status-badge';
-        badgeText.textContent = 'Not on LMS';
-        pageTitleEl.textContent = tab.title || 'Unsupported Page';
-        pageTitleEl.title = tab.url;
-        countsSummaryEl.textContent = 'Please open an IIITK LMS page first.';
-        allResources = [];
-        updateSummaryAndTabs();
-        renderList();
-        setStatusMsg('Open a page on lmsug25.iiitkottayam.ac.in and click Rescan.', 'warning');
+        badgeText.textContent = 'Unsupported';
+        showResults(tab.title || 'Unsupported Page', '', [], 0);
+        countsSummaryEl.textContent = 'Browser pages (chrome://, file://, Web Store) can’t be scanned.';
+        setStatusMsg('Open a normal web page and click Rescan.', 'warning');
         return;
       }
 
-      // Execute in-page extraction
+      statusBadge.className = 'status-badge connected';
+      badgeText.textContent = 'Ready';
+
       const results = await chrome.scripting.executeScript({
         target: { tabId: tab.id },
-        func: async () => {
-          const host = location.hostname;
-          const h1 = document.querySelector('.page-header-headings h1, #page-header h1, h1');
-          let pageTitle = (h1?.innerText || document.title || 'LMS Page').trim();
-          pageTitle = pageTitle.replace(/\s*\|\s*.*$/, '').trim();
-          pageTitle = pageTitle.replace(/^course\s*:\s*/i, '').trim();
-
-          const isPdf = (v) => /\.pdf$/i.test((v || '').split(/[?#]/)[0]);
-          const isPptx = (v) => /\.pptx$/i.test((v || '').split(/[?#]/)[0]);
-          const isPpt = (v) => /\.ppt$/i.test((v || '').split(/[?#]/)[0]);
-          const isUnsupported = (v) => /\.(?:odp|doc|docx|xls|xlsx|zip|rar|7z|tar|gz|mp4|mkv|avi|mov|mp3|wav|jpg|jpeg|png|gif|webp|svg)$/i.test((v || '').split(/[?#]/)[0]);
-
-          function classifyType(filename, url = '', contentType = '') {
-            const cleanName = (filename || '').split(/[?#]/)[0].toLowerCase();
-            const cleanUrl = (url || '').split(/[?#]/)[0].toLowerCase();
-            const ct = (contentType || '').toLowerCase();
-
-            if (isPdf(cleanName) || isPdf(cleanUrl) || ct.includes('application/pdf')) return 'pdf';
-            if (isPptx(cleanName) || isPptx(cleanUrl) || ct.includes('presentationml.presentation')) return 'pptx';
-            if (isPpt(cleanName) || isPpt(cleanUrl) || ct.includes('powerpoint') || ct.includes('ms-powerpoint')) return 'ppt';
-            return null;
-          }
-
-          const anchors = [...document.querySelectorAll('a[href]')];
-          const rawCandidates = [];
-          const seenCandidateHrefs = new Set();
-
-          for (const a of anchors) {
-            let u;
-            try { u = new URL(a.href, location.href); } catch { continue; }
-            if (u.hostname !== host && !u.hostname.includes('iiitkottayam.ac.in')) continue;
-
-            const cleanHref = u.origin + u.pathname + u.search;
-            if (seenCandidateHrefs.has(cleanHref)) continue;
-            seenCandidateHrefs.add(cleanHref);
-
-            // Clean title / label
-            let label = '';
-            const instEl = a.querySelector('.instancename');
-            if (instEl) {
-              const clone = instEl.cloneNode(true);
-              clone.querySelectorAll('.accesshide').forEach(el => el.remove());
-              label = clone.innerText.trim();
-            }
-            if (!label) {
-              label = (a.innerText || a.getAttribute('aria-label') || a.title || '').trim().replace(/\s+/g, ' ');
-            }
-            label = label.replace(/\s+(?:File|Document|Resource)\s*$/i, '').trim();
-
-            const segs = u.pathname.split('/').filter(Boolean);
-            const pathName = decodeURIComponent(segs[segs.length - 1] || '');
-
-            rawCandidates.push({
-              url: cleanHref,
-              label,
-              pathName,
-              pathname: u.pathname
-            });
-          }
-
-          const discovered = [];
-          const seenFinalUrls = new Set();
-
-          function addDiscovered(url, label, rawFilename, type) {
-            if (!url || seenFinalUrls.has(url) || !type) return;
-            seenFinalUrls.add(url);
-            discovered.push({
-              url,
-              label: label || rawFilename || 'LMS Resource',
-              rawFilename: rawFilename || '',
-              type
-            });
-          }
-
-          for (const item of rawCandidates) {
-            // Direct matches (including pluginfile.php links ending with supported extension)
-            if (isUnsupported(item.pathName) || isUnsupported(item.url)) continue;
-
-            const directType = classifyType(item.pathName, item.url);
-            if (directType) {
-              addDiscovered(item.url, item.label, item.pathName, directType);
-              continue;
-            }
-
-            // Inspect Moodle resource view links (/mod/resource/view.php)
-            // Explicitly ignore /mod/folder/, /mod/assign/, /mod/quiz/, etc.
-            if (!/\/mod\/resource\/view\.php$/i.test(item.pathname)) continue;
-
-            try {
-              const response = await fetch(item.url, { credentials: 'include', redirect: 'follow' });
-              const finalUrl = response.url || item.url;
-              const contentType = (response.headers.get('content-type') || '').toLowerCase();
-              const contentDisp = response.headers.get('content-disposition') || '';
-
-              let dispFilename = '';
-              if (contentDisp) {
-                const cdMatch = contentDisp.match(/filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?/i);
-                if (cdMatch && cdMatch[1]) {
-                  dispFilename = decodeURIComponent(cdMatch[1].trim());
-                }
-              }
-
-              const finalUrlObj = new URL(finalUrl);
-              const finalSegs = finalUrlObj.pathname.split('/').filter(Boolean);
-              const finalPath = decodeURIComponent(finalSegs[finalSegs.length - 1] || '');
-
-              if (isUnsupported(dispFilename) || isUnsupported(finalPath) || isUnsupported(finalUrl)) {
-                continue;
-              }
-
-              // Resolved to direct file or content-disposition
-              const resolvedType = classifyType(dispFilename, finalUrl, contentType) || classifyType(finalPath);
-              if (resolvedType) {
-                addDiscovered(finalUrl, item.label, dispFilename || finalPath, resolvedType);
-                continue;
-              }
-
-              // If HTML page returned, parse embedded media
-              if (contentType.includes('text/html')) {
-                const html = await response.text();
-                const parsedDoc = new DOMParser().parseFromString(html, 'text/html');
-
-                const embedElements = [
-                  ...parsedDoc.querySelectorAll('iframe[src], embed[src], object[data], div.resourceworkaround a[href], div.resourcecontent a[href], a[href*="pluginfile.php"]')
-                ];
-
-                for (const el of embedElements) {
-                  const rawSrc = el.getAttribute('src') || el.getAttribute('data') || el.getAttribute('href');
-                  if (!rawSrc) continue;
-                  try {
-                    const u = new URL(rawSrc, finalUrl);
-                    if (u.hostname !== host && !u.hostname.includes('iiitkottayam.ac.in')) continue;
-
-                    const eSegs = u.pathname.split('/').filter(Boolean);
-                    const eName = decodeURIComponent(eSegs[eSegs.length - 1] || '');
-                    if (isUnsupported(eName) || isUnsupported(u.href)) continue;
-
-                    const eType = classifyType(eName, u.href);
-                    if (eType) {
-                      addDiscovered(u.href, item.label, eName, eType);
-                      break;
-                    }
-                  } catch { }
-                }
-              }
-            } catch {
-              // Ignore fetch failure
-            }
-          }
-
-          return { pageTitle, items: discovered };
-        }
+        func: scanPageForFiles
       });
 
-      const extracted = results?.[0]?.result;
-      const rawItems = extracted?.items || [];
-      const title = extracted?.pageTitle || tab.title || 'LMS Page';
+      const extracted = results?.[0]?.result || {};
+      showResults(extracted.pageTitle || tab.title || 'Page', extracted.site, extracted.items || [], extracted.skippedFolders || 0);
 
-      pageTitleEl.textContent = title;
-      pageTitleEl.title = title;
-
-      allResources = uniquifyBatch(rawItems);
-      updateSummaryAndTabs();
-      renderList();
-      updateCtaButton();
-
-      if (allResources.length > 0) {
-        setStatusMsg(`Scan complete. ${allResources.length} downloadable resource(s) found.`, 'success');
+      if (allResources.length) {
+        setStatusMsg(`Scan complete. ${allResources.length} downloadable file(s) found.`, 'success');
       } else {
-        setStatusMsg('Scan complete. No PDF, PPT, or PPTX resources found on this page.', 'warning');
+        setStatusMsg('Scan complete. No downloadable files found on this page.', 'warning');
       }
     } catch (err) {
       pageTitleEl.textContent = 'Scan Error';
@@ -487,10 +516,44 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  // Rescan button
   rescanBtn.addEventListener('click', () => scanCurrentPage());
 
-  // Download action
+  const hasChrome = typeof chrome !== 'undefined' && !!chrome.runtime?.id;
+
+  // Reflect the background download job in the UI
+  function renderJob(job) {
+    if (!job) return;
+    const done = job.total - job.queue.length;
+    const pct = job.total ? Math.round((done / job.total) * 100) : 0;
+    progressBox.classList.add('active');
+    progressFill.style.width = `${pct}%`;
+
+    if (job.status === 'running') {
+      isDownloading = true;
+      rescanBtn.disabled = true;
+      setStatusMsg(`Downloading ${Math.min(done + 1, job.total)} of ${job.total}…\n${job.current || ''}\nYou can close this popup — downloads continue in the background.`);
+    } else {
+      isDownloading = false;
+      rescanBtn.disabled = isScanning;
+      const where = `Saved to Downloads / ${job.folder}`;
+      if (job.status === 'cancelled') {
+        setStatusMsg(`Stopped. Started ${job.started} of ${job.total} download(s).\n${where}`, 'warning');
+      } else if (!job.failures.length) {
+        setStatusMsg(`✓ Started all ${job.started} download(s).\n${where}`, 'success');
+      } else {
+        const errDetails = job.failures.slice(0, 3).join('\n') + (job.failures.length > 3 ? `\n…and ${job.failures.length - 3} more` : '');
+        setStatusMsg(`Started ${job.started} of ${job.total} download(s). ${job.failures.length} failed:\n${errDetails}`, 'error');
+      }
+    }
+    updateCtaButton();
+  }
+
+  if (hasChrome && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area === 'session' && changes.job) renderJob(changes.job.newValue);
+    });
+  }
+
   downloadBtn.addEventListener('click', async () => {
     const selectedList = allResources.filter(r => r.selected);
     if (!selectedList.length || isDownloading) return;
@@ -501,26 +564,13 @@ document.addEventListener('DOMContentLoaded', () => {
     progressBox.classList.add('active');
     progressFill.style.width = '0%';
 
-    let startedCount = 0;
-    const rawTitle = pageTitleEl.textContent || 'LMS';
-    const safeTitle = rawTitle.replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/\s+/g, '_').trim().slice(0, 60);
-    const now = new Date();
-    const dateStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
-    const folderName = `${safeTitle}_${dateStr}_lms`;
-
-    const failures = [];
-
-    setStatusMsg(`Starting ${selectedList.length} download(s)… Keep Chrome open.`);
-
-    if (typeof chrome === 'undefined' || !chrome.downloads) {
+    // Preview mode (no extension APIs): simulate progress
+    if (!hasChrome) {
       for (let i = 0; i < selectedList.length; i++) {
-        const item = selectedList[i];
-        const pct = Math.round(((i + 1) / selectedList.length) * 100);
-        progressFill.style.width = `${pct}%`;
-        setStatusMsg(`Downloading ${i + 1} of ${selectedList.length}…\n${item.filename}`);
+        progressFill.style.width = `${Math.round(((i + 1) / selectedList.length) * 100)}%`;
+        setStatusMsg(`Downloading ${i + 1} of ${selectedList.length}…\n${selectedList[i].filename}`);
         await new Promise(res => setTimeout(res, 200));
       }
-      progressFill.style.width = '100%';
       isDownloading = false;
       rescanBtn.disabled = false;
       updateCtaButton();
@@ -528,41 +578,32 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
 
-    for (let i = 0; i < selectedList.length; i++) {
-      const item = selectedList[i];
-      const pct = Math.round(((i) / selectedList.length) * 100);
-      progressFill.style.width = `${pct}%`;
-      setStatusMsg(`Downloading ${i + 1} of ${selectedList.length}…\n${item.filename}`);
+    // Folder: LMSprint/<site>/<Page_Title>_<YYYYMMDD>
+    const safeTitle = (pageTitleEl.textContent || 'files')
+      .replace(/[<>:"/\\|?*\x00-\x1F]/g, '_').replace(/\s+/g, '_').trim().slice(0, 60) || 'files';
+    const now = new Date();
+    const dateStr = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
+    const folder = `LMSprint/${safeFolder(currentSite)}/${safeTitle}_${dateStr}`;
 
-      try {
-        await chrome.downloads.download({
-          url: item.url,
-          filename: `${folderName}/${item.filename}`,
-          conflictAction: 'uniquify',
-          saveAs: false
-        });
-        startedCount++;
-        // Small pause between downloads to avoid browser throttling
-        await new Promise(res => setTimeout(res, 260));
-      } catch (err) {
-        failures.push(`${item.filename}: ${err.message || 'Failed'}`);
-      }
+    const items = selectedList.map(r => ({ url: r.url, filename: r.filename, base: r.base, type: r.type }));
+    const res = await chrome.runtime.sendMessage({ type: 'start', folder, items });
+    if (!res?.ok) {
+      isDownloading = false;
+      rescanBtn.disabled = false;
+      updateCtaButton();
+      setStatusMsg(res?.error || 'Could not start downloads.', 'error');
     }
-
-    progressFill.style.width = '100%';
-    isDownloading = false;
-    rescanBtn.disabled = false;
-    updateCtaButton();
-
-    if (failures.length === 0) {
-      setStatusMsg(`✓ Started all ${startedCount} download(s).\nSaved to Chrome Downloads / IIITK_LMS`, 'success');
-    } else {
-      const summary = `Started ${startedCount} of ${selectedList.length} download(s). ${failures.length} failed:\n`;
-      const errDetails = failures.slice(0, 3).join('\n') + (failures.length > 3 ? `\n…and ${failures.length - 3} more` : '');
-      setStatusMsg(summary + errDetails, 'error');
-    }
+    // Progress arrives through chrome.storage.onChanged → renderJob
   });
 
-  // Initial scan on load
-  scanCurrentPage();
+  // On open: show an in-progress (or just-finished) batch, then scan
+  (async () => {
+    await scanCurrentPage();
+    if (!hasChrome || !chrome.storage?.session) return;
+    const job = (await chrome.storage.session.get('job')).job;
+    if (!job) return;
+    const recent = job.status === 'running' || (Date.now() - (job.finishedAt || job.startedAt || 0)) < 2 * 60 * 1000;
+    if (recent) renderJob(job);
+    else chrome.runtime.sendMessage({ type: 'clear' });
+  })();
 });
